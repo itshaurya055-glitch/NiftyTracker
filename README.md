@@ -10,6 +10,7 @@
 [![Vite](https://img.shields.io/badge/Vite-6-646CFF?logo=vite&logoColor=white)](https://vite.dev)
 [![SQLite](https://img.shields.io/badge/Database-SQLite_3-003B57?logo=sqlite&logoColor=white)](https://sqlite.org)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](Dockerfile)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 A real-time monitoring dashboard and research pipeline that measures how **16 independent AI investor agents** converge on NSE **NIFTY 50** news — across core strategies, sector specialists, and time horizons — and tests whether herding correlates with forward market returns.
 
@@ -312,4 +313,4 @@ ConsensusIQ/
 
 ## License
 
-Released under the **MIT License**.
+Released under the [MIT License](LICENSE).
