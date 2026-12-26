@@ -2,8 +2,21 @@ from groq import Groq
 from dotenv import load_dotenv
 import os
 import json
+import logging
 
 load_dotenv(override=True)
+
+logger = logging.getLogger(__name__)
+
+# Models for cross-model herding experiment
+# Using two distinct model architectures on Groq to measure inter-model agreement
+MODEL_PRIMARY = "openai/gpt-oss-20b"
+MODEL_SECONDARY = "qwen/qwen3.8-27b"
+
+AVAILABLE_MODELS = {
+    "gpt-oss-20b": MODEL_PRIMARY,
+    "qwen3.8-27b": MODEL_SECONDARY,
+}
 
 
 def get_groq_client():
@@ -67,7 +80,7 @@ Return format:
     return json.loads(response_text)
 
 
-def analyze_news_multi_agent(title, content):
+def analyze_news_multi_agent(title, content, model_name=None):
     """
     Call Groq once to simulate all 4 agents (conservative, momentum, value, risk_averse).
     Returns a dict mapping agent name to their individual analysis.
@@ -119,7 +132,7 @@ You must return a valid JSON object matching the following structure:
 """
 
     completion = client.chat.completions.create(
-        model="llama-3.1-8b-instant",  # Successor model, extremely fast
+        model=model_name or MODEL_PRIMARY,
         messages=[
             {"role": "system", "content": "You are an expert multi-agent financial analyst coordinator. Return JSON only."},
             {"role": "user", "content": prompt}
@@ -132,3 +145,32 @@ You must return a valid JSON object matching the following structure:
     response_text = response_text.replace("```json", "").replace("```", "")
     
     return json.loads(response_text)
+
+
+def analyze_news_both_models(title, content):
+    """
+    Run the same article through both LLM models to enable cross-model
+    herding comparison. Returns a dict keyed by model short-name.
+
+    This is the core of the multi-model experiment: if two different
+    model architectures (LLaMA vs Gemma) produce the same signals,
+    that's genuine algorithmic herding rather than prompt-induced bias.
+    """
+    results = {}
+    for short_name, full_model in AVAILABLE_MODELS.items():
+        try:
+            result = analyze_news_multi_agent(title, content, model_name=full_model)
+            results[short_name] = {
+                "model": full_model,
+                "agents": result,
+                "status": "ok",
+            }
+        except Exception as exc:
+            logger.warning("[MultiModel] %s failed for '%s': %s", short_name, title[:50], exc)
+            results[short_name] = {
+                "model": full_model,
+                "agents": {},
+                "status": "error",
+                "error": str(exc),
+            }
+    return results

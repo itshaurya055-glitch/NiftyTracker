@@ -13,7 +13,7 @@ def get_db():
 
 
 def init_db():
-    """Create all tables if they don't exist."""
+    """Create all tables and indexes if they don't exist."""
     conn = get_db()
     c = conn.cursor()
 
@@ -25,6 +25,10 @@ def init_db():
         url TEXT UNIQUE,
         created_at TEXT DEFAULT (datetime('now','localtime'))
     )
+    """)
+
+    c.execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_news_url ON news(url)
     """)
 
     c.execute("""
@@ -50,14 +54,16 @@ def init_db():
         sector TEXT,
         event_type TEXT,
         impact TEXT,
-        timestamp TEXT DEFAULT (datetime('now','localtime'))
+        model_name TEXT DEFAULT 'llama-3.1-8b',
+        timestamp TEXT DEFAULT (datetime('now','localtime')),
+        UNIQUE(article_title, agent_name, model_name)
     )
     """)
 
     c.execute("""
     CREATE TABLE IF NOT EXISTS herd_scores(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        article_title TEXT,
+        article_title TEXT UNIQUE,
         herd_score REAL,
         risk_level TEXT,
         timestamp TEXT DEFAULT (datetime('now','localtime'))
@@ -83,17 +89,47 @@ def init_db():
     )
     """)
 
-    # Migrate: add created_at to old tables if missing
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS model_agreement(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        article_title TEXT,
+        model_a TEXT,
+        model_b TEXT,
+        intra_model_agreement REAL,
+        cross_model_agreement REAL,
+        timestamp TEXT DEFAULT (datetime('now','localtime')),
+        UNIQUE(article_title, model_a, model_b)
+    )
+    """)
+
+    # Migrate: add created_at / timestamp / model_name to old tables if missing
     for table in ("news", "signals", "agent_signals"):
         col_field = "created_at" if table != "agent_signals" else "timestamp"
         try:
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col_field} TEXT DEFAULT (datetime('now','localtime'))")
         except Exception:
-            pass  # column already exists
+            pass
+
+    try:
+        c.execute("ALTER TABLE agent_signals ADD COLUMN model_name TEXT DEFAULT 'llama-3.1-8b'")
+    except Exception:
+        pass
 
     conn.commit()
     conn.close()
     print("[DB] Initialized successfully.")
+
+
+# ─────────────────────────────────────────
+# SEEN URLS / CACHE
+# ─────────────────────────────────────────
+
+def get_seen_urls() -> set[str]:
+    """Retrieve all URLs already ingested into the database."""
+    conn = get_db()
+    rows = conn.execute("SELECT url FROM news WHERE url IS NOT NULL").fetchall()
+    conn.close()
+    return {r["url"] for r in rows if r["url"]}
 
 
 # ─────────────────────────────────────────
@@ -134,14 +170,14 @@ def save_signal(title, direction, confidence, sector, event_type, impact):
 # SAVE AGENT SIGNAL
 # ─────────────────────────────────────────
 
-def save_agent_signal(article_title, agent_name, direction, confidence, sector, event_type, impact):
+def save_agent_signal(article_title, agent_name, direction, confidence, sector, event_type, impact, model_name='llama-3.1-8b'):
     conn = get_db()
     conn.execute(
         """
-        INSERT INTO agent_signals(article_title, agent_name, direction, confidence, sector, event_type, impact, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'))
+        INSERT OR IGNORE INTO agent_signals(article_title, agent_name, direction, confidence, sector, event_type, impact, model_name, timestamp)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'))
         """,
-        (article_title, agent_name, direction, confidence, sector, event_type, impact)
+        (article_title, agent_name, direction, confidence, sector, event_type, impact, model_name)
     )
     conn.commit()
     conn.close()
@@ -156,7 +192,7 @@ def save_herd_score(article_title, herd_score, risk_level):
     conn = get_db()
     conn.execute(
         """
-        INSERT INTO herd_scores(article_title, herd_score, risk_level, timestamp)
+        INSERT OR REPLACE INTO herd_scores(article_title, herd_score, risk_level, timestamp)
         VALUES (?, ?, ?, ?)
         """,
         (article_title, herd_score, risk_level, timestamp)
@@ -194,6 +230,23 @@ def save_correlation_result(timestamp, herd_score, future_return_pct):
         VALUES (?, ?, ?)
         """,
         (timestamp, herd_score, future_return_pct)
+    )
+    conn.commit()
+    conn.close()
+
+
+# ─────────────────────────────────────────
+# SAVE MODEL COMPARISON
+# ─────────────────────────────────────────
+
+def save_model_comparison(article_title, model_a, model_b, intra_agreement, cross_agreement):
+    conn = get_db()
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO model_agreement(article_title, model_a, model_b, intra_model_agreement, cross_model_agreement, timestamp)
+        VALUES (?, ?, ?, ?, ?, datetime('now','localtime'))
+        """,
+        (article_title, model_a, model_b, intra_agreement, cross_agreement)
     )
     conn.commit()
     conn.close()

@@ -37,7 +37,7 @@ from datetime import datetime, timedelta
 from flask import Flask, render_template, jsonify, Response, request
 
 from src.database import get_db, init_db
-from src.herd_score import calculate_weighted_consensus
+from src.herd_score import calculate_weighted_consensus, score_to_risk
 
 # ─────────────────────────────────────────
 # App setup
@@ -88,14 +88,7 @@ def _seconds_to_human(seconds: int) -> str:
 
 
 def _herd_to_risk(score: float) -> str:
-    if score >= 85:
-        return "CRITICAL"
-    elif score >= 70:
-        return "HIGH RISK"
-    elif score >= 55:
-        return "MEDIUM RISK"
-    else:
-        return "LOW RISK"
+    return score_to_risk(score)
 
 
 def _get_latest_herd_score() -> float:
@@ -480,53 +473,140 @@ def chart_risk_distribution():
 
 @app.route("/api/correlation-analytics")
 def correlation_analytics():
-    conn = get_db()
+    try:
+        from correlation_engine import compute_correlation
+        data = compute_correlation()
+        if data.get("status") == "ok":
+            conn = get_db()
+            total = conn.execute(
+                "SELECT COUNT(*) as c FROM market_snapshots WHERE nifty_price > 0 AND avg_weighted_score > 0"
+            ).fetchone()["c"]
+            conn.close()
 
-    total = conn.execute(
-        "SELECT COUNT(*) as c FROM market_snapshots WHERE nifty_price > 0 AND avg_weighted_score > 0"
-    ).fetchone()["c"]
-
-    # Consecutive snapshot pairs → (herd_score_t, return_t+1)
-    rows = conn.execute(
-        """
-        SELECT herd, p1, p2 FROM (
-            SELECT
-                avg_weighted_score AS herd,
-                nifty_price        AS p1,
-                LEAD(nifty_price) OVER (ORDER BY timestamp ASC) AS p2
-            FROM market_snapshots
-            WHERE nifty_price > 0 AND avg_weighted_score > 0
-        ) WHERE p2 IS NOT NULL
-        """
-    ).fetchall()
-    conn.close()
-
-    pairs = [
-        (r["herd"], (r["p2"] - r["p1"]) / r["p1"] * 100)
-        for r in rows if r["p1"] > 0
-    ]
-
-    corr = 0.0
-    avg_return_high = 0.0
-    n_high = 0
-
-    if len(pairs) >= 2:
-        herd_vals   = [p[0] for p in pairs]
-        return_vals = [p[1] for p in pairs]
-        corr        = _pearson(herd_vals, return_vals)
-        high        = [p[1] for p in pairs if p[0] >= 75]
-        avg_return_high = round(sum(high) / len(high), 4) if high else 0.0
-        n_high      = len(high)
-
-    scatter = [{"herd": round(p[0], 2), "return": round(p[1], 4)} for p in pairs]
+            return jsonify({
+                "snapshots":            total,
+                "correlation":          data["pearson_r"],
+                "p_value":              data["p_value"],
+                "ci_95_lower":          data["ci_95_lower"],
+                "ci_95_upper":          data["ci_95_upper"],
+                "interpretation":       data["interpretation"],
+                "caveat":               data["caveat"],
+                "avg_return_high_herd": data["avg_return_high_herd"] or 0.0,
+                "avg_return_low_herd":  data["avg_return_low_herd"] or 0.0,
+                "n_high_herd":          data["n_high_herd"],
+                "scatter":              [{"herd": s["herd_score"], "return": s["forward_return_pct"]} for s in data["scatter"]],
+                "pairs_available":      data["n_pairs"],
+            })
+    except Exception as exc:
+        logger.error("[Correlation API] Error: %s", exc)
 
     return jsonify({
-        "snapshots":             total,
-        "correlation":           corr,
-        "avg_return_high_herd":  avg_return_high,
-        "n_high_herd":           n_high,
-        "scatter":               scatter,
-        "pairs_available":       len(pairs),
+        "snapshots":            0,
+        "correlation":          0.0,
+        "p_value":              1.0,
+        "avg_return_high_herd": 0.0,
+        "n_high_herd":          0,
+        "scatter":              [],
+        "pairs_available":      0,
+        "interpretation":       "No data available",
+        "caveat":               "Correlation does not imply causation.",
+    })
+
+
+# ---------- Cross-Model Agreement (Multi-Model Experiment) ----------
+
+@app.route("/api/cross-model-agreement")
+def cross_model_agreement():
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT
+            article_title,
+            model_a,
+            model_b,
+            intra_model_agreement,
+            cross_model_agreement,
+            timestamp
+        FROM model_agreement
+        ORDER BY timestamp DESC
+        LIMIT 50
+        """
+    ).fetchall()
+
+    stats = conn.execute(
+        """
+        SELECT
+            COUNT(*) as total_articles,
+            AVG(intra_model_agreement) as avg_intra,
+            AVG(cross_model_agreement) as avg_cross
+        FROM model_agreement
+        """
+    ).fetchone()
+    conn.close()
+
+    total = stats["total_articles"] if stats else 0
+    avg_intra = round(stats["avg_intra"], 2) if stats and stats["avg_intra"] is not None else 0.0
+    avg_cross = round(stats["avg_cross"], 2) if stats and stats["avg_cross"] is not None else 0.0
+    bias_delta = round(avg_intra - avg_cross, 2)
+
+    return jsonify({
+        "total_compared":            total,
+        "avg_intra_model_agreement": avg_intra,
+        "avg_cross_model_agreement": avg_cross,
+        "prompt_bias_gap":           bias_delta,
+        "interpretation": (
+            f"Intra-model agreement across personas averages {avg_intra}%, while cross-model agreement "
+            f"between distinct LLM architectures averages {avg_cross}% (gap: {bias_delta}%)."
+            if total > 0 else "No cross-model comparisons yet. Run pipeline to generate comparative data."
+        ),
+        "recent_comparisons": [
+            {
+                "title":           r["article_title"],
+                "model_a":         r["model_a"],
+                "model_b":         r["model_b"],
+                "intra_agreement": r["intra_model_agreement"],
+                "cross_agreement": r["cross_model_agreement"],
+                "timestamp":       r["timestamp"],
+            }
+            for r in rows
+        ],
+    })
+
+
+# ---------- Data Collection Summary ----------
+
+@app.route("/api/data-summary")
+def data_summary():
+    conn = get_db()
+    articles_cnt = conn.execute("SELECT COUNT(DISTINCT url) as c FROM news").fetchone()["c"]
+    signals_cnt = conn.execute("SELECT COUNT(*) as c FROM agent_signals").fetchone()["c"]
+    snapshots_cnt = conn.execute("SELECT COUNT(*) as c FROM market_snapshots").fetchone()["c"]
+    herd_avg = conn.execute("SELECT AVG(herd_score) as avg FROM herd_scores").fetchone()["avg"]
+
+    dates_row = conn.execute(
+        "SELECT MIN(timestamp) as start_ts, MAX(timestamp) as end_ts FROM market_snapshots"
+    ).fetchone()
+    conn.close()
+
+    from correlation_engine import compute_correlation
+    corr_data = compute_correlation()
+
+    return jsonify({
+        "unique_articles":     articles_cnt,
+        "total_agent_signals": signals_cnt,
+        "market_snapshots":    snapshots_cnt,
+        "avg_herd_score":      round(herd_avg, 2) if herd_avg else 0.0,
+        "collection_period": {
+            "start": dates_row["start_ts"] if dates_row else None,
+            "end":   dates_row["end_ts"] if dates_row else None,
+        },
+        "correlation": {
+            "pearson_r":      corr_data.get("pearson_r"),
+            "p_value":        corr_data.get("p_value"),
+            "n_pairs":        corr_data.get("n_pairs"),
+            "interpretation": corr_data.get("interpretation"),
+            "caveat":         corr_data.get("caveat"),
+        }
     })
 
 
@@ -665,8 +745,11 @@ def _take_lightweight_snapshot() -> dict:
 
 @app.route("/api/scheduler-status")
 def scheduler_status():
+    from src.market_data import is_market_open
     now = time.time()
     return jsonify({
+        "market_open":        is_market_open(),
+        "market_hours":       "Mon-Fri 09:15 - 15:30 IST",
         "next_snapshot_secs": max(0, int(_next_snapshot_ts - now)),
         "next_pipeline_secs": max(0, int(_next_pipeline_ts - now)),
         "next_snapshot_ts":   datetime.fromtimestamp(_next_snapshot_ts).strftime("%H:%M:%S") if _next_snapshot_ts else None,
@@ -694,17 +777,27 @@ def _start_scheduler():
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
         from src.pipeline import run_pipeline
+        from src.market_data import is_market_open
 
         # ── Job 1: Lightweight snapshot every 15 min (free) ──────────
         def _snapshot_job():
             global _next_snapshot_ts
+            if not is_market_open():
+                logger.info("[Scheduler] Indian market closed (outside Mon-Fri 09:15-15:30 IST). Snapshot skipped.")
+                _next_snapshot_ts = time.time() + 15 * 60
+                return
             _take_lightweight_snapshot()
             _next_snapshot_ts = time.time() + 15 * 60
 
         # ── Job 2: Full AI pipeline every 60 min (uses API credits) ──
         def _pipeline_job():
             global _next_pipeline_ts
-            logger.info("[Scheduler] Firing full pipeline job.")
+            if not is_market_open():
+                logger.info("[Scheduler] Indian market closed (outside Mon-Fri 09:15-15:30 IST). Pipeline job skipped.")
+                _next_pipeline_ts = time.time() + 60 * 60
+                return
+
+            logger.info("[Scheduler] Market open — Firing full pipeline job.")
             try:
                 result = run_pipeline()
                 _push_sse({"type": "pipeline_complete", **result})
@@ -729,7 +822,7 @@ def _start_scheduler():
 
         logger.info(
             "[Scheduler] Started ✔ "
-            "Snapshot every 15 min | Full pipeline every 60 min."
+            "Snapshot every 15 min | Full pipeline every 60 min (NSE Market Hours: Mon-Fri 09:15-15:30 IST)."
         )
     except ImportError:
         logger.warning("[Scheduler] APScheduler not installed – auto-jobs disabled.")
@@ -746,10 +839,11 @@ init_db()
 
 # Start background scheduler (outside reloader to avoid double-start)
 import os
-if os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not app.debug:
+debug_mode = os.environ.get("FLASK_DEBUG", "0").lower() in ("1", "true")
+if not debug_mode or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
     _start_scheduler()
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
-    app.run(debug=True, host="0.0.0.0", port=port, threaded=True)
+    app.run(debug=debug_mode, host="0.0.0.0", port=port, threaded=True)
