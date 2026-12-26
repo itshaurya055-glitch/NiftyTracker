@@ -1,0 +1,69 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;650;700;750;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+@import "tailwindcss";
+
+@theme inline {
+  --font-monitor: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-telemetry: "IBM Plex Mono", ui-monospace, monospace;
+  --color-paper: var(--nt-paper);
+  --color-panel: var(--nt-panel);
+  --color-card: var(--nt-card);
+  --color-ink: var(--nt-ink);
+  --color-soft: var(--nt-soft);
+  --color-muted: var(--nt-muted);
+  --color-label: var(--nt-label);
+  --color-hair: var(--nt-hair);
+  --color-primary: var(--nt-primary);
+  --color-on-primary: var(--nt-on-primary);
+  --color-orchid: #b45fd6;
+  --color-orchid-ink: var(--nt-orchid-ink);
+  --color-orchid-wash: var(--nt-orchid-wash);
+}
+
+@layer base {
+  .nt-demo {
+    --nt-paper: #efefed;
+    --nt-panel: #e8e8e5;
+    --nt-card: #f8f8f6;
+    --nt-ink: #141414;
+    --nt-soft: #4a4a47;
+    --nt-muted: #8a8a84;
+    --nt-label: #62625c;
+    --nt-hair: rgb(20 20 20 / .09);
+    --nt-primary: #2b1f45;
+    --nt-on-primary: #fff;
+    --nt-orchid-ink: #793598;
+    --nt-orchid-wash: #f1e6f5;
+    --nt-hover-glow: rgb(180 95 214 / .152);
+    --nt-hover-dots: rgb(121 53 152 / .232);
+    color-scheme: light;
+  }
+  .nt-demo[data-theme="dark"] {
+    --nt-paper: #111111;
+    --nt-panel: #171717;
+    --nt-card: #1d1d1c;
+    --nt-ink: #f1f1ee;
+    --nt-soft: #c2c2bd;
+    --nt-muted: #7d7d78;
+    --nt-label: #a7a7a0;
+    --nt-hair: rgb(255 255 255 / .08);
+    --nt-primary: #ecebe6;
+    --nt-on-primary: #151515;
+    --nt-orchid-ink: #dda3f1;
+    --nt-orchid-wash: #37243d;
+    --nt-hover-glow: rgb(180 95 214 / .192);
+    --nt-hover-dots: rgb(221 163 241 / .264);
+    color-scheme: dark;
+  }
+  .nt-demo :focus-visible {
+    outline: 2px solid var(--nt-orchid-ink);
+    outline-offset: 3px;
+  }
+  .nt-demo button:enabled { cursor: pointer; }
+  @media (prefers-reduced-motion: reduce) {
+    .nt-demo *, .nt-demo *::before, .nt-demo *::after {
+      animation-duration: .01ms !important;
+      transition-duration: .01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}

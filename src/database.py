@@ -102,7 +102,44 @@ def init_db():
     )
     """)
 
-    # Migrate: add created_at / timestamp / model_name to old tables if missing
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS demo_sessions(
+        session_id TEXT PRIMARY KEY,
+        started_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        created_ip TEXT,
+        created_at TEXT DEFAULT (datetime('now','localtime'))
+    )
+    """)
+
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS access_requests(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        role TEXT,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        detail TEXT,
+        email_sent INTEGER DEFAULT 0,
+        email_status TEXT,
+        created_at TEXT DEFAULT (datetime('now','localtime'))
+    )
+    """)
+
+    c.execute("""
+    CREATE TABLE IF NOT EXISTS sector_herd_scores(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sector TEXT NOT NULL,
+        herd_score REAL,
+        risk_level TEXT,
+        dominant_direction TEXT,
+        signal_count INTEGER DEFAULT 0,
+        avg_confidence REAL DEFAULT 0.0,
+        timestamp TEXT DEFAULT (datetime('now','localtime')),
+        UNIQUE(sector, timestamp)
+    )
+    """)
+
+    # Migrate: add created_at / timestamp / model_name / camp / sector to old tables if missing
     for table in ("news", "signals", "agent_signals"):
         col_field = "created_at" if table != "agent_signals" else "timestamp"
         try:
@@ -110,8 +147,34 @@ def init_db():
         except Exception:
             pass
 
+    migrations = [
+        "ALTER TABLE agent_signals ADD COLUMN model_name TEXT DEFAULT 'llama-3.1-8b'",
+        "ALTER TABLE agent_signals ADD COLUMN camp TEXT DEFAULT 'core'",
+        "ALTER TABLE herd_scores ADD COLUMN sector TEXT DEFAULT 'MARKET'",
+        "ALTER TABLE news ADD COLUMN sector TEXT DEFAULT 'MARKET'",
+    ]
+    for stmt in migrations:
+        try:
+            c.execute(stmt)
+        except Exception:
+            pass
+
+    # Backfill sector labels on existing news/herd_scores rows if still MARKET
     try:
-        c.execute("ALTER TABLE agent_signals ADD COLUMN model_name TEXT DEFAULT 'llama-3.1-8b'")
+        from src.sectors import classify_article_sector, normalize_sector
+        rows = c.execute("SELECT id, title, content, sector FROM news").fetchall()
+        for r in rows:
+            if not r["sector"] or r["sector"] in ("MARKET", "UNKNOWN"):
+                sec = classify_article_sector(r["title"] or "", r["content"] or "")
+                c.execute("UPDATE news SET sector = ? WHERE id = ?", (sec, r["id"]))
+                c.execute("UPDATE herd_scores SET sector = ? WHERE article_title = ? AND (sector IS NULL OR sector = 'MARKET')", (sec, r["title"]))
+        # Also normalize legacy sector names on agent_signals
+        sig_sectors = c.execute("SELECT DISTINCT sector FROM agent_signals").fetchall()
+        for sr in sig_sectors:
+            old_s = sr["sector"]
+            new_s = normalize_sector(old_s)
+            if old_s and old_s != new_s:
+                c.execute("UPDATE agent_signals SET sector = ? WHERE sector = ?", (new_s, old_s))
     except Exception:
         pass
 
@@ -136,14 +199,14 @@ def get_seen_urls() -> set[str]:
 # SAVE NEWS
 # ─────────────────────────────────────────
 
-def save_news(title, content, url):
+def save_news(title, content, url, sector="MARKET"):
     conn = get_db()
     conn.execute(
         """
-        INSERT OR IGNORE INTO news(title, content, url, created_at)
-        VALUES (?, ?, ?, datetime('now','localtime'))
+        INSERT OR IGNORE INTO news(title, content, url, sector, created_at)
+        VALUES (?, ?, ?, ?, datetime('now','localtime'))
         """,
-        (title, content, url)
+        (title, content, url, sector)
     )
     conn.commit()
     conn.close()
@@ -170,14 +233,14 @@ def save_signal(title, direction, confidence, sector, event_type, impact):
 # SAVE AGENT SIGNAL
 # ─────────────────────────────────────────
 
-def save_agent_signal(article_title, agent_name, direction, confidence, sector, event_type, impact, model_name='llama-3.1-8b'):
+def save_agent_signal(article_title, agent_name, direction, confidence, sector, event_type, impact, model_name='Llama-3.3-70B-Instruct', camp='core'):
     conn = get_db()
     conn.execute(
         """
-        INSERT OR IGNORE INTO agent_signals(article_title, agent_name, direction, confidence, sector, event_type, impact, model_name, timestamp)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'))
+        INSERT OR IGNORE INTO agent_signals(article_title, agent_name, direction, confidence, sector, event_type, impact, model_name, camp, timestamp)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now','localtime'))
         """,
-        (article_title, agent_name, direction, confidence, sector, event_type, impact, model_name)
+        (article_title, agent_name, direction, confidence, sector, event_type, impact, model_name, camp)
     )
     conn.commit()
     conn.close()
@@ -187,15 +250,29 @@ def save_agent_signal(article_title, agent_name, direction, confidence, sector, 
 # SAVE HERD SCORE
 # ─────────────────────────────────────────
 
-def save_herd_score(article_title, herd_score, risk_level):
+def save_herd_score(article_title, herd_score, risk_level, sector="MARKET"):
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn = get_db()
     conn.execute(
         """
-        INSERT OR REPLACE INTO herd_scores(article_title, herd_score, risk_level, timestamp)
-        VALUES (?, ?, ?, ?)
+        INSERT OR REPLACE INTO herd_scores(article_title, herd_score, risk_level, sector, timestamp)
+        VALUES (?, ?, ?, ?, ?)
         """,
-        (article_title, herd_score, risk_level, timestamp)
+        (article_title, herd_score, risk_level, sector, timestamp)
+    )
+    conn.commit()
+    conn.close()
+
+
+def save_sector_herd_score(sector: str, herd_score: float, risk_level: str, dominant_direction: str, signal_count: int, avg_confidence: float):
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    conn = get_db()
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO sector_herd_scores(sector, herd_score, risk_level, dominant_direction, signal_count, avg_confidence, timestamp)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (sector, herd_score, risk_level, dominant_direction, signal_count, avg_confidence, timestamp)
     )
     conn.commit()
     conn.close()
@@ -219,23 +296,6 @@ def save_market_snapshot(timestamp, nifty_price, avg_weighted_score, article_cou
 
 
 # ─────────────────────────────────────────
-# SAVE CORRELATION RESULT
-# ─────────────────────────────────────────
-
-def save_correlation_result(timestamp, herd_score, future_return_pct):
-    conn = get_db()
-    conn.execute(
-        """
-        INSERT INTO correlation_results(timestamp, herd_score, future_return_pct)
-        VALUES (?, ?, ?)
-        """,
-        (timestamp, herd_score, future_return_pct)
-    )
-    conn.commit()
-    conn.close()
-
-
-# ─────────────────────────────────────────
 # SAVE MODEL COMPARISON
 # ─────────────────────────────────────────
 
@@ -250,3 +310,51 @@ def save_model_comparison(article_title, model_a, model_b, intra_agreement, cros
     )
     conn.commit()
     conn.close()
+
+
+# ─────────────────────────────────────────
+# DEMO SESSIONS (30-MINUTE ACCESS WINDOW)
+# ─────────────────────────────────────────
+
+def create_demo_session(session_id: str, started_at: float, expires_at: float, created_ip: str = ""):
+    conn = get_db()
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO demo_sessions(session_id, started_at, expires_at, created_ip)
+        VALUES (?, ?, ?, ?)
+        """,
+        (session_id, started_at, expires_at, created_ip)
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_demo_session(session_id: str):
+    if not session_id:
+        return None
+    conn = get_db()
+    row = conn.execute(
+        "SELECT session_id, started_at, expires_at, created_ip, created_at FROM demo_sessions WHERE session_id = ?",
+        (session_id,)
+    ).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+# ─────────────────────────────────────────
+# ACCESS REQUESTS
+# ─────────────────────────────────────────
+
+def save_access_request(role: str, name: str, email: str, detail: str, email_sent: bool = False, email_status: str = ""):
+    conn = get_db()
+    cursor = conn.execute(
+        """
+        INSERT INTO access_requests(role, name, email, detail, email_sent, email_status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now','localtime'))
+        """,
+        (role, name, email, detail, 1 if email_sent else 0, email_status)
+    )
+    request_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return request_id

@@ -1,7 +1,7 @@
 """
 check_daily.py
 --------------
-Daily monitoring utility for ConsensusIQ.
+Daily monitoring utility for NiftyTracker.
 Run this script every evening during your 1-week collection to:
   1. Inspect counts: unique articles, signals, snapshots, herd scores
   2. Verify data integrity & absence of duplicates
@@ -30,7 +30,7 @@ def inspect():
     c = conn.cursor()
 
     print("\n" + "=" * 65)
-    print("CONSENSUSIQ — DAILY DATA INTEGRITY & MONITORING REPORT")
+    print("NIFTYTRACKER — DAILY DATA INTEGRITY & MONITORING REPORT")
     print("=" * 65)
     print(f"Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(f"Database:  {os.path.abspath(DB_PATH)}\n")

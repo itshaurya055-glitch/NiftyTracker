@@ -1,0 +1,25 @@
+[Unit]
+Description=NiftyTracker Flask App & Daily NSE Market Scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/niftytracker
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Kolkata
+Environment=PORT=5000
+Environment=DB_PATH=/opt/niftytracker/market_news.db
+EnvironmentFile=-/opt/niftytracker/.env
+# IMPORTANT: Keep --workers 1 so APScheduler runs exactly once (no duplicate API calls).
+ExecStart=/opt/niftytracker/.venv/bin/gunicorn app:app --bind 127.0.0.1:5000 --worker-class gthread --workers 1 --threads 8 --timeout 120
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

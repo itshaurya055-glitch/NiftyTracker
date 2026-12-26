@@ -5,6 +5,11 @@ __pycache__/
 *.so
 *.pyd
 *.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # ── Virtual Environments ──────────────────
 .venv/
@@ -13,19 +18,34 @@ env/
 ENV/
 
 # ── uv / pip ──────────────────────────────
-# uv.lock IS committed (reproducible installs)
-.python-version
+# uv.lock and .python-version are committed for reproducible installs
 
 # ── Environment / Secrets ─────────────────
 .env
 .env.*
 !.env.example
+*.pem
+*.key
 
-# ── Database ──────────────────────────────
+# ── Database & Backups ────────────────────
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
-data/logs/
+data/
+backups/
+
+# ── Frontend / Node / Vite ────────────────
+node_modules/
+frontend/dist/
+dist/
+.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
 
 # ── IDE / Editor ──────────────────────────
 .vscode/
@@ -33,11 +53,14 @@ data/logs/
 .cursor/
 .claude/
 *.code-workspace
+*.swp
+*.swo
 
 # ── OS ────────────────────────────────────
 .DS_Store
 Thumbs.db
 desktop.ini
+ehthumbs.db
 
 # ── Logs & temp ───────────────────────────
 *.log
@@ -46,6 +69,5 @@ tmp/
 temp/
 
 # ── Distribution / Build ──────────────────
-dist/
 build/
 *.egg-info/

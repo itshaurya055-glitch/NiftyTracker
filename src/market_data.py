@@ -45,7 +45,3 @@ def get_nifty_close() -> float:
         pass
 
     return 0.0
-
-
-# Alias for backward compatibility
-get_nifty_price = get_nifty_close

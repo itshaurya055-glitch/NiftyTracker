@@ -1,5 +1,5 @@
 """
-app.py  –  ConsensusIQ Flask Backend
+app.py  –  NiftyTracker Flask Backend
 ======================================
 Routes
 ------
@@ -29,15 +29,36 @@ POST /api/run-snapshot          → Manually trigger lightweight snapshot
 
 import json
 import logging
-import math
+import os
+import re
+import secrets
+import smtplib
 import time
 import threading
 from datetime import datetime, timedelta
+from email.message import EmailMessage
+from urllib.parse import quote
 
-from flask import Flask, render_template, jsonify, Response, request
+from dotenv import load_dotenv
+from flask import Flask, jsonify, Response, request, redirect, send_from_directory, make_response
 
-from src.database import get_db, init_db
-from src.herd_score import calculate_weighted_consensus, score_to_risk
+from src.agents import AGENTS, CAMP_LABELS, get_agent_camp, get_agent_label, list_agents_by_camp
+from src.database import (
+    get_db,
+    init_db,
+    create_demo_session,
+    get_demo_session,
+    save_access_request,
+)
+from src.groq_agent import get_llm_config
+from src.herd_score import (
+    calculate_camp_balanced_consensus,
+    calculate_sector_herd_scores,
+    score_to_risk,
+)
+from src.sectors import CANONICAL_SECTORS, normalize_sector, sector_display_label
+
+load_dotenv()
 
 # ─────────────────────────────────────────
 # App setup
@@ -49,7 +70,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-app = Flask(__name__, template_folder="templates")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LANDING_DIST_DIR = os.path.join(BASE_DIR, "frontend", "dist")
+DEMO_COOKIE_NAME = "nt_demo_sid"
+DEMO_DURATION_SECONDS = max(60, int(os.environ.get("DEMO_DURATION_MINUTES", "30")) * 60)
+REQUEST_ACCESS_EMAIL = os.environ.get("REQUEST_ACCESS_EMAIL", "thisbug069@gmail.com").strip() or "thisbug069@gmail.com"
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+app = Flask(__name__)
 
 # ─────────────────────────────────────────
 # SSE subscriber registry
@@ -101,16 +129,132 @@ def _get_latest_herd_score() -> float:
     return float(row["herd_score"]) if row else 0.0
 
 
-def _pearson(x: list, y: list) -> float:
-    """Pearson r – no external dependencies."""
-    n = len(x)
-    if n < 2:
-        return 0.0
-    mx, my = sum(x) / n, sum(y) / n
-    num = sum((xi - mx) * (yi - my) for xi, yi in zip(x, y))
-    dx  = math.sqrt(sum((xi - mx) ** 2 for xi in x))
-    dy  = math.sqrt(sum((yi - my) ** 2 for yi in y))
-    return round(num / (dx * dy), 4) if dx and dy else 0.0
+def _get_or_create_demo_session(create_if_missing: bool = True):
+    """Return (session_dict, is_new_cookie)."""
+    sid = (request.cookies.get(DEMO_COOKIE_NAME) or "").strip()
+    if sid:
+        sess = get_demo_session(sid)
+        if sess:
+            return sess, False
+        # Cookie points to unknown session (e.g. wiped DB); issue a fresh one only when requested
+    if not create_if_missing:
+        return None, False
+    new_sid = secrets.token_urlsafe(24)
+    now = time.time()
+    expires = now + DEMO_DURATION_SECONDS
+    ip = (request.headers.get("X-Forwarded-For", request.remote_addr or "")).split(",")[0].strip()
+    create_demo_session(new_sid, now, expires, ip)
+    return {
+        "session_id": new_sid,
+        "started_at": now,
+        "expires_at": expires,
+        "created_ip": ip,
+    }, True
+
+
+def _serialize_demo_state(sess: dict | None) -> dict:
+    if not sess:
+        return {
+            "started": False,
+            "active": False,
+            "expired": False,
+            "remaining_seconds": DEMO_DURATION_SECONDS,
+            "duration_seconds": DEMO_DURATION_SECONDS,
+            "started_at": None,
+            "expires_at": None,
+            "request_access_email": REQUEST_ACCESS_EMAIL,
+        }
+    now = time.time()
+    remaining = max(0, int(round(float(sess["expires_at"]) - now)))
+    expired = remaining <= 0
+    return {
+        "started": True,
+        "active": not expired,
+        "expired": expired,
+        "remaining_seconds": remaining,
+        "duration_seconds": DEMO_DURATION_SECONDS,
+        "started_at": int(sess["started_at"]),
+        "expires_at": int(sess["expires_at"]),
+        "request_access_email": REQUEST_ACCESS_EMAIL,
+    }
+
+
+def _attach_demo_cookie(resp, sess: dict):
+    resp.set_cookie(
+        DEMO_COOKIE_NAME,
+        sess["session_id"],
+        max_age=30 * 24 * 3600,  # persist expiration state for 30 days so reload cannot reset
+        httponly=True,
+        samesite="Lax",
+        secure=request.is_secure,
+    )
+    return resp
+
+
+def _is_demo_cookie_expired() -> bool:
+    sid = (request.cookies.get(DEMO_COOKIE_NAME) or "").strip()
+    if not sid:
+        return False
+    sess = get_demo_session(sid)
+    if not sess:
+        return False
+    return time.time() >= float(sess["expires_at"])
+
+
+def _send_access_email(role: str, name: str, email: str, detail: str) -> tuple[bool, str]:
+    """
+    Attempt SMTP delivery if SMTP_HOST/SMTP_USER/SMTP_PASS are configured.
+    Returns (email_sent, status_message).
+    """
+    smtp_host = os.environ.get("SMTP_HOST", "").strip()
+    smtp_port = int(os.environ.get("SMTP_PORT", "587").strip() or "587")
+    smtp_user = os.environ.get("SMTP_USER", "").strip()
+    smtp_pass = os.environ.get("SMTP_PASS", "").strip()
+    smtp_from = os.environ.get("SMTP_FROM", "").strip() or smtp_user
+    use_tls = os.environ.get("SMTP_USE_TLS", "true").strip().lower() not in ("0", "false", "no")
+
+    if not (smtp_host and smtp_from):
+        return False, "smtp_not_configured"
+
+    role_label = {
+        "research": "Research / Academic Evaluation",
+        "deploy": "Team / Deployment Access",
+        "invest": "Research / Evaluation",
+        "raise": "Self-hosting / API Access",
+    }.get(role, role or "General Access")
+
+    msg = EmailMessage()
+    msg["Subject"] = f"[NiftyTracker] Access Request — {name}"
+    msg["From"] = smtp_from
+    msg["To"] = REQUEST_ACCESS_EMAIL
+    msg["Reply-To"] = email
+    msg.set_content(
+        f"New NiftyTracker access request:\n\n"
+        f"Name:    {name}\n"
+        f"Email:   {email}\n"
+        f"Track:   {role_label}\n"
+        f"Details: {detail}\n"
+        f"Time:    {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+    )
+
+    try:
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server:
+                if smtp_user and smtp_pass:
+                    server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                if use_tls:
+                    server.starttls()
+                if smtp_user and smtp_pass:
+                    server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+        logger.info("[AccessRequest] Email delivered to %s for %s", REQUEST_ACCESS_EMAIL, email)
+        return True, "sent_smtp"
+    except Exception as exc:
+        logger.error("[AccessRequest] SMTP failed: %s", exc)
+        return False, f"smtp_error: {exc}"
 
 
 # ─────────────────────────────────────────
@@ -119,7 +263,90 @@ def _pearson(x: list, y: list) -> float:
 
 @app.route("/")
 def index():
-    return render_template("dashboard.html")
+    dist_index = os.path.join(LANDING_DIST_DIR, "index.html")
+    if os.path.isfile(dist_index):
+        return send_from_directory(LANDING_DIST_DIR, "index.html")
+    return redirect("/demo")
+
+
+@app.route("/assets/<path:filename>")
+def landing_assets(filename: str):
+    assets_dir = os.path.join(LANDING_DIST_DIR, "assets")
+    if os.path.isdir(assets_dir):
+        return send_from_directory(assets_dir, filename)
+    return jsonify({"error": "Frontend assets not built"}), 404
+
+
+@app.route("/dashboard")
+def dashboard_redirect():
+    return redirect("/demo")
+
+
+@app.route("/demo")
+def demo():
+    sess, is_new = _get_or_create_demo_session(create_if_missing=True)
+    dist_demo = os.path.join(LANDING_DIST_DIR, "demo.html")
+    if os.path.isfile(dist_demo):
+        resp = make_response(send_from_directory(LANDING_DIST_DIR, "demo.html"))
+    else:
+        resp = make_response(jsonify({"error": "Demo frontend not built. Run npm run build in frontend/."}), 503)
+    if is_new:
+        _attach_demo_cookie(resp, sess)
+    return resp
+
+
+@app.route("/api/demo/status")
+def api_demo_status():
+    sess, _ = _get_or_create_demo_session(create_if_missing=False)
+    return jsonify(_serialize_demo_state(sess))
+
+
+@app.route("/api/demo/start", methods=["POST"])
+def api_demo_start():
+    sess, is_new = _get_or_create_demo_session(create_if_missing=True)
+    resp = make_response(jsonify(_serialize_demo_state(sess)))
+    if is_new:
+        _attach_demo_cookie(resp, sess)
+    return resp
+
+
+@app.route("/api/request-access", methods=["POST"])
+def api_request_access():
+    data = request.get_json(silent=True) or {}
+    role = str(data.get("role", "research")).strip()[:40]
+    name = str(data.get("name", "")).strip()[:120]
+    email = str(data.get("email", "")).strip()[:180]
+    detail = str(data.get("detail", "")).strip()[:1000]
+
+    if not name or not _EMAIL_RE.match(email) or not detail:
+        return jsonify({
+            "ok": False,
+            "error": "Please provide your name, a valid email address, and a brief note about your use case.",
+        }), 400
+
+    email_sent, email_status = _send_access_email(role, name, email, detail)
+    req_id = save_access_request(role, name, email, detail, email_sent=email_sent, email_status=email_status)
+
+    subject = quote(f"[NiftyTracker] Access Request — {name}")
+    body = quote(
+        f"Hi,\n\n"
+        f"I would like to request access to NiftyTracker.\n\n"
+        f"Name: {name}\n"
+        f"Email: {email}\n"
+        f"Track: {role}\n"
+        f"Details: {detail}\n"
+    )
+    mailto_url = f"mailto:{REQUEST_ACCESS_EMAIL}?subject={subject}&body={body}"
+
+    return jsonify({
+        "ok": True,
+        "id": req_id,
+        "email_sent": email_sent,
+        "mode": "smtp" if email_sent else "mailto_fallback",
+        "email_status": email_status,
+        "recipient": REQUEST_ACCESS_EMAIL,
+        "mailto_url": mailto_url,
+    })
 
 
 # ---------- NIFTY Price ----------
@@ -266,28 +493,198 @@ def get_sector_analysis():
 
 @app.route("/api/agent-signals")
 def get_agent_signals():
+    camp_filter = (request.args.get("camp") or "").strip().lower()
     conn = get_db()
     rows = conn.execute(
         """
         SELECT agent_name, direction, confidence, sector, impact,
+               COALESCE(camp, 'core') as camp,
+               COALESCE(model_name, '') as model_name,
                COALESCE(timestamp, datetime('now','localtime')) as timestamp
         FROM agent_signals
-        ORDER BY id DESC LIMIT 8
+        ORDER BY id DESC LIMIT 64
         """
     ).fetchall()
     conn.close()
 
-    return jsonify([
-        {
+    out = []
+    for r in rows:
+        camp = r["camp"] or get_agent_camp(r["agent_name"])
+        if camp_filter and camp_filter != "all" and camp != camp_filter:
+            continue
+        out.append({
             "name":       r["agent_name"],
+            "label":      get_agent_label(r["agent_name"]),
+            "camp":       camp,
             "direction":  r["direction"],
             "confidence": r["confidence"],
-            "sector":     r["sector"],
+            "sector":     normalize_sector(r["sector"]),
+            "sector_label": sector_display_label(r["sector"]),
             "impact":     r["impact"],
             "timestamp":  r["timestamp"],
+        })
+    return jsonify(out[:16])
+
+
+# ---------- Camp-wise Herd Scores (16-Agent Structure) ----------
+
+@app.route("/api/camp-herd-scores")
+def api_camp_herd_scores():
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT agent_name, COALESCE(camp, 'core') as camp, direction, confidence, sector
+        FROM agent_signals
+        ORDER BY id DESC LIMIT 800
+        """
+    ).fetchall()
+    conn.close()
+
+    signals = [dict(r) for r in rows]
+    for s in signals:
+        s["camp"] = get_agent_camp(s["agent_name"]) if s["agent_name"] in AGENTS else (s["camp"] or "core")
+
+    balanced = calculate_camp_balanced_consensus(signals)
+    cfg = get_llm_config()
+    return jsonify({
+        "overall_score": balanced["overall_score"],
+        "dominant_direction": balanced["dominant_direction"],
+        "risk_level": balanced["risk_level"],
+        "total_agents_defined": len(AGENTS),
+        "model": "multi-agent-llm",
+        "api_configured": bool(cfg["api_key"]),
+        "camp_labels": CAMP_LABELS,
+        "camps": balanced["camps"],
+        "agents_by_camp": list_agents_by_camp(),
+    })
+
+
+# ---------- Sector-wise Herd Scores ----------
+
+@app.route("/api/sector-herd-scores")
+def api_sector_herd_scores():
+    conn = get_db()
+    rows = conn.execute(
+        """
+        SELECT agent_name, COALESCE(camp, 'core') as camp, direction, confidence, sector
+        FROM agent_signals
+        ORDER BY id DESC LIMIT 1200
+        """
+    ).fetchall()
+    conn.close()
+
+    signals = [dict(r) for r in rows]
+    computed = calculate_sector_herd_scores(signals)
+    by_sec = {item["sector"]: item for item in computed}
+
+    # Include all 8 canonical sectors so the dashboard stays predictable (zero-signal sectors included cleanly)
+    result = []
+    for sec in CANONICAL_SECTORS:
+        if sec in by_sec:
+            item = by_sec[sec]
+            result.append({
+                **item,
+                "label": sector_display_label(sec),
+            })
+        else:
+            result.append({
+                "sector": sec,
+                "label": sector_display_label(sec),
+                "herd_score": 0.0,
+                "risk_level": "LOW",
+                "dominant_direction": "HOLD",
+                "signal_count": 0,
+                "avg_confidence": 0.0,
+                "buy_pct": 0.0,
+                "hold_pct": 0.0,
+                "sell_pct": 0.0,
+            })
+
+    if "MARKET" in by_sec:
+        result.append({**by_sec["MARKET"], "label": sector_display_label("MARKET")})
+
+    result.sort(key=lambda x: (x["signal_count"] > 0, x["herd_score"], x["signal_count"]), reverse=True)
+    return jsonify({
+        "sectors": result,
+        "active_sectors": sum(1 for r in result if r["signal_count"] > 0),
+        "total_signals": len(signals),
+    })
+
+
+@app.route("/api/sector-herd-score/<sector>")
+def api_sector_herd_detail(sector: str):
+    target = normalize_sector(sector)
+    conn = get_db()
+    all_rows = conn.execute(
+        """
+        SELECT article_title, agent_name, COALESCE(camp, 'core') as camp,
+               direction, confidence, sector, impact, event_type, timestamp
+        FROM agent_signals
+        ORDER BY id DESC LIMIT 1500
+        """
+    ).fetchall()
+    news_rows = conn.execute(
+        """
+        SELECT n.title, n.sector, n.created_at, hs.herd_score, hs.risk_level
+        FROM news n
+        LEFT JOIN herd_scores hs ON n.title = hs.article_title
+        ORDER BY n.id DESC LIMIT 60
+        """
+    ).fetchall()
+    conn.close()
+
+    matched = [dict(r) for r in all_rows if normalize_sector(r["sector"]) == target]
+    if not matched:
+        return jsonify({
+            "sector": target,
+            "label": sector_display_label(target),
+            "herd_score": 0.0,
+            "risk_level": "LOW",
+            "dominant_direction": "HOLD",
+            "signal_count": 0,
+            "avg_confidence": 0.0,
+            "camps": {},
+            "recent_signals": [],
+            "recent_articles": [],
+        })
+
+    for s in matched:
+        s["camp"] = get_agent_camp(s["agent_name"]) if s["agent_name"] in AGENTS else (s["camp"] or "core")
+
+    sec_summary = calculate_sector_herd_scores(matched)[0]
+    camp_summary = calculate_camp_balanced_consensus(matched)["camps"]
+    articles = [
+        {
+            "title": r["title"],
+            "herd_score": r["herd_score"],
+            "risk_level": r["risk_level"],
+            "created_at": r["created_at"],
         }
-        for r in rows
-    ])
+        for r in news_rows
+        if normalize_sector(r["sector"]) == target
+    ][:10]
+
+    return jsonify({
+        **sec_summary,
+        "label": sector_display_label(target),
+        "camps": camp_summary,
+        "camp_labels": CAMP_LABELS,
+        "recent_signals": [
+            {
+                "agent_name": s["agent_name"],
+                "label": get_agent_label(s["agent_name"]),
+                "camp": s["camp"],
+                "direction": s["direction"],
+                "confidence": s["confidence"],
+                "impact": s["impact"],
+                "event_type": s["event_type"],
+                "article_title": s["article_title"],
+                "timestamp": s["timestamp"],
+            }
+            for s in matched[:20]
+        ],
+        "recent_articles": articles,
+    })
 
 
 # ---------- Recent News ----------
@@ -562,8 +959,8 @@ def cross_model_agreement():
         "recent_comparisons": [
             {
                 "title":           r["article_title"],
-                "model_a":         r["model_a"],
-                "model_b":         r["model_b"],
+                "model_a":         "LLM-A",
+                "model_b":         "LLM-B",
                 "intra_agreement": r["intra_model_agreement"],
                 "cross_agreement": r["cross_model_agreement"],
                 "timestamp":       r["timestamp"],
@@ -656,6 +1053,9 @@ def live_feed():
 @app.route("/api/run-pipeline", methods=["POST"])
 def trigger_pipeline():
     """Kick off the AI pipeline in a background thread."""
+    if _is_demo_cookie_expired():
+        return jsonify({"status": "error", "error": "demo_expired", "message": "Your 30-minute demo has ended. Please request access."}), 403
+
     def _run():
         from src.pipeline import run_pipeline
         try:
@@ -762,6 +1162,9 @@ def scheduler_status():
 @app.route("/api/run-snapshot", methods=["POST"])
 def trigger_snapshot():
     """Trigger a lightweight snapshot immediately."""
+    if _is_demo_cookie_expired():
+        return jsonify({"status": "error", "error": "demo_expired", "message": "Your 30-minute demo has ended. Please request access."}), 403
+
     def _run():
         _take_lightweight_snapshot()
     threading.Thread(target=_run, daemon=True).start()
@@ -838,7 +1241,6 @@ def _start_scheduler():
 init_db()
 
 # Start background scheduler (outside reloader to avoid double-start)
-import os
 debug_mode = os.environ.get("FLASK_DEBUG", "0").lower() in ("1", "true")
 if not debug_mode or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
     _start_scheduler()

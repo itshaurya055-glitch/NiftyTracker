@@ -1,5 +1,5 @@
 """
-ConsensusIQ - API Key & Model Token Limit Inspector
+NiftyTracker - API Key & Model Token Limit Inspector
 Inspects active API keys from .env, tests their connectivity,
 and queries live rate limits (TPM, RPM, Remaining Tokens) directly from the providers.
 """
@@ -45,7 +45,7 @@ def check_groq():
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
-        "User-Agent": "ConsensusIQ-Inspector/1.0",
+        "User-Agent": "NiftyTracker-Inspector/1.0",
     }
 
     # 1. Fetch available models
@@ -69,7 +69,7 @@ def check_groq():
         print(f"Connection Error: {e}")
         return
 
-    # 2. Check limits for ConsensusIQ configured models
+    # 2. Check limits for NiftyTracker configured models
     models_to_test = [
         ("Primary Model", "openai/gpt-oss-20b"),
         ("Secondary Model", "qwen/qwen3.8-27b"),
@@ -146,7 +146,7 @@ def check_tavily():
         if r.status_code == 200:
             print("Key Status : VALID (HTTP 200 OK)")
             print("Quota Info : Tavily Free Tier grants 1,000 searches/month.")
-            print("Usage Tip  : With 1 search/hr during market hours (6/day), ConsensusIQ uses ~130/month (well within 1,000).")
+            print("Usage Tip  : With 1 search/hr during market hours (6/day), NiftyTracker uses ~130/month (well within 1,000).")
         else:
             print(f"Key Status : FAILED (HTTP {r.status_code}): {r.text}")
     except Exception as e:
@@ -155,7 +155,7 @@ def check_tavily():
 
 def main():
     print("\n" + "#" * 66)
-    print("       ConsensusIQ - API CREDENTIALS & RATE LIMIT AUDIT")
+    print("       NiftyTracker - API CREDENTIALS & RATE LIMIT AUDIT")
     print("#" * 66 + "\n")
 
     check_groq()

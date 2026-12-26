@@ -76,8 +76,6 @@ def _pearson_with_stats(x: list[float], y: list[float]) -> dict:
         # Approximate p-value using the incomplete beta function relationship
         # For small n, this is a reasonable approximation
         df = n - 2
-        x_val = df / (df + t_stat ** 2)
-        # Use a simple approximation for the t-distribution CDF
         p_value = _approx_t_pvalue(abs(t_stat), df)
 
     # 95% Confidence interval via Fisher z-transform
